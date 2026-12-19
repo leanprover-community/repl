@@ -11,6 +11,11 @@
    "endPos": {"line": 3, "column": 17}}],
  "messages":
  [{"severity": "warning",
+   "pos": {"line": 2, "column": 2},
+   "endPos": {"line": 2, "column": 24},
+   "data":
+   "syntax 'Mathlib.Tactic.induction'' has been deprecated: use `induction` instead\n\nNote: This linter can be disabled with `set_option linter.deprecated.syntax false`"},
+  {"severity": "warning",
    "pos": {"line": 1, "column": 0},
    "endPos": {"line": 1, "column": 7},
    "data": "declaration uses `sorry`"}],
