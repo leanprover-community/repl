@@ -14,6 +14,12 @@
 
 {"proofStatus": "Incomplete: open goals remain",
  "proofState": 1,
+ "messages":
+ [{"severity": "warning",
+   "pos": {"line": 0, "column": 0},
+   "endPos": {"line": 0, "column": 0},
+   "data":
+   "syntax 'Mathlib.Tactic.induction'' has been deprecated: use `induction` instead\n\nNote: This linter can be disabled with `set_option linter.deprecated.syntax false`"}],
  "goals":
  ["case zero\n⊢ 0 + 1 > 0",
   "case succ\nx : Nat\nhx : x + 1 > x\n⊢ x + 1 + 1 > x + 1"]}

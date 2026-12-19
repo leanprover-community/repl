@@ -1,7 +1,12 @@
 {"env": 0}
 
 {"messages":
- [{"severity": "error",
+ [{"severity": "warning",
+   "pos": {"line": 2, "column": 2},
+   "endPos": {"line": 2, "column": 29},
+   "data":
+   "syntax 'Mathlib.Tactic.cases'' has been deprecated: use `obtain`, `rcases` or `cases` instead\n\nNote: This linter can be disabled with `set_option linter.deprecated.syntax false`"},
+  {"severity": "error",
    "pos": {"line": 3, "column": 19},
    "endPos": {"line": 3, "column": 20},
    "data":
@@ -22,6 +27,12 @@
 
 {"proofStatus": "Incomplete: open goals remain",
  "proofState": 1,
+ "messages":
+ [{"severity": "warning",
+   "pos": {"line": 0, "column": 0},
+   "endPos": {"line": 0, "column": 0},
+   "data":
+   "syntax 'Mathlib.Tactic.cases'' has been deprecated: use `obtain`, `rcases` or `cases` instead\n\nNote: This linter can be disabled with `set_option linter.deprecated.syntax false`"}],
  "goals": ["case intro\nn : ℕ\nh : n ≠ 2\n⊢ 1 = 0"]}
 
 {"proofStatus": "Incomplete: contains metavariable(s)",
