@@ -14,6 +14,7 @@ namespace REPL
 structure CommandOptions where
   allTactics : Option Bool := none
   rootGoals : Option Bool := none
+  strictAudit : Option Bool := none
   /--
   Should be "full", "tactics", "original", or "substantive".
   Anything else is ignored.
@@ -117,6 +118,46 @@ def Tactic.of (goals tactic : String) (pos endPos : Lean.Position) (proofState :
     proofState,
     usedConstants }
 
+
+/-- Kernel & compiler-trust finding for a single declaration or InfoTree term. -/
+structure KernelAxiomFinding where
+  decl : String
+  kind : String
+  source : String
+  isUnsafe : Bool
+  isPartial : Bool
+  hasImplementedBy : Bool
+  hasExtern : Bool
+  hasInitAttr : Bool
+  axioms : Array String
+  nonStandardAxioms : Array String
+  hasSorryAx : Bool
+  verdict : String
+deriving ToJson, FromJson
+
+/-- Summary of opt-in fail-closed kernel & InfoTree audit for a REPL command. -/
+structure KernelAuditSummary where
+  trustedBase : Array String
+  auditedCount : Nat
+  transientCount : Nat
+  retroactiveAttrCount : Nat
+  hasSorryAx : Bool
+  hasNonT0Axiom : Bool
+  hasUnsafe : Bool
+  hasPartial : Bool
+  hasImplementedBy : Bool
+  hasExtern : Bool
+  hasInitAttr : Bool
+  sorryAxDecls : Array String
+  nonT0Decls : Array String
+  unsafeDecls : Array String
+  partialDecls : Array String
+  implementedByDecls : Array String
+  externDecls : Array String
+  initAttrDecls : Array String
+  findings : Array KernelAxiomFinding
+deriving ToJson, FromJson
+
 /--
 A response to a Lean command.
 `env` can be used in later calls, to build on the stored environment.
@@ -127,6 +168,7 @@ structure CommandResponse where
   sorries : List Sorry := []
   tactics : List Tactic := []
   infotree : Option Json := none
+  kernelAudit : Option KernelAuditSummary := none
 deriving FromJson
 
 def Json.nonemptyList [ToJson α] (k : String) : List α → List (String × Json)
@@ -139,7 +181,8 @@ instance : ToJson CommandResponse where
     Json.nonemptyList "messages" r.messages,
     Json.nonemptyList "sorries" r.sorries,
     Json.nonemptyList "tactics" r.tactics,
-    match r.infotree with | some j => [("infotree", j)] | none => []
+    match r.infotree with | some j => [("infotree", j)] | none => [],
+    match r.kernelAudit with | some ka => [("kernelAudit", toJson ka)] | none => []
   ]
 
 /--

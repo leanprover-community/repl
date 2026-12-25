@@ -11,6 +11,10 @@ import REPL.Lean.Environment
 import REPL.Lean.InfoTree
 import REPL.Lean.InfoTree.ToJson
 import REPL.Snapshots
+import Lean.Compiler.ImplementedByAttr
+import Lean.Compiler.ExternAttr
+import Lean.Compiler.InitAttr
+import Lean.Structure
 
 /-!
 # A REPL for Lean.
@@ -72,6 +76,11 @@ structure State where
   and report the numerical index for the recorded state at each sorry.
   -/
   proofStates : Array ProofSnapshot := #[]
+  /--
+  Per-environment cache of constants already proven `sorryAx`-free by
+  `findKernelSorryFallback`, kept parallel to `cmdStates`.
+  -/
+  sorryFreeCaches : Array Lean.NameSet := #[]
 
 /--
 The Lean REPL monad.
@@ -83,9 +92,11 @@ abbrev M (m : Type → Type) := StateT State m
 variable [Monad m] [MonadLiftT IO m]
 
 /-- Record an `CommandSnapshot` into the REPL state, returning its index for future use. -/
-def recordCommandSnapshot (state : CommandSnapshot) : M m Nat := do
+def recordCommandSnapshot (state : CommandSnapshot) (sorryFreeCache : Lean.NameSet := {}) : M m Nat := do
   let id := (← get).cmdStates.size
-  modify fun s => { s with cmdStates := s.cmdStates.push state }
+  modify fun s => { s with
+    cmdStates := s.cmdStates.push state
+    sorryFreeCaches := s.sorryFreeCaches.push sorryFreeCache }
   return id
 
 /-- Record a `ProofSnapshot` into the REPL state, returning its index for future use. -/
@@ -290,6 +301,526 @@ def unpickleProofSnapshot (n : UnpickleProofState) : M IO (ProofStepResponse ⊕
   let (proofState, _) ← ProofSnapshot.unpickle n.unpickleProofStateFrom cmdSnapshot?
   Sum.inl <$> createProofStepReponse proofState
 
+
+namespace KernelAudit
+
+def allowedT0 : List Name := [`propext, `Classical.choice, `Quot.sound]
+
+/--
+Standalone DFS axiom collector over `env.setExporting false`.
+Does not rely on `Lean.collectAxioms` / `exportedAxiomsExt` (avoids lean4#15226
+under-reporting on mutual imported inductives in v4.30-v4.36 and lean4#8840
+axiom-type skipping in <v4.23).
+-/
+partial def dfsAxioms (env : Environment) (stack : List Name)
+    (visited : NameSet) (axioms : NameSet) : NameSet :=
+  match stack with
+  | [] => axioms
+  | c :: rest =>
+    if visited.contains c then
+      dfsAxioms env rest visited axioms
+    else
+      let visited := visited.insert c
+      match env.find? c with
+      | none => dfsAxioms env rest visited axioms
+      | some cinfo =>
+        let axioms := match cinfo with
+          | .axiomInfo _ => axioms.insert c
+          | _ => axioms
+        let next := Id.run do
+          let mut acc := rest
+          for dep in cinfo.type.getUsedConstants do
+            if !visited.contains dep then acc := dep :: acc
+          if let some val := cinfo.value? (allowOpaque := true) then
+            for dep in val.getUsedConstants do
+              if !visited.contains dep then acc := dep :: acc
+          match cinfo with
+          | .inductInfo iv =>
+            for nm in iv.all do
+              if !visited.contains nm then acc := nm :: acc
+            for ctor in iv.ctors do
+              if !visited.contains ctor then acc := ctor :: acc
+          | .recInfo rv =>
+            for rule in rv.rules do
+              for dep in rule.rhs.getUsedConstants do
+                if !visited.contains dep then acc := dep :: acc
+          | _ => pure ()
+          return acc
+        dfsAxioms env next visited axioms
+
+def collectAxiomsDFS (env : Environment) (decl : Name) : List Name :=
+  let privEnv := env.setExporting false
+  (dfsAxioms privEnv [decl] {} {}).toList
+
+def stripLambdasExact (k : Nat) (e : Expr) : Option Expr :=
+  match k, e with
+  | 0, e => some e
+  | k + 1, .lam _ _ body _ => stripLambdasExact k body
+  | _, _ => none
+
+def hasLargeElimCasesOn (kEnv : Kernel.Environment) (indName : Name) (iv : InductiveVal) : Bool :=
+  match kEnv.find? (.str indName "casesOn") with
+  | some cinfo => cinfo.levelParams.length == iv.levelParams.length + 1
+  | none => false
+
+def isCanonicalIndApp (indName : Name) (iv : InductiveVal) (totalBinders : Nat) (e : Expr) : Bool :=
+  let expectedLevels := iv.levelParams.map Level.param
+  let numArgs := iv.numParams + iv.numIndices
+  match e.getAppFn with
+  | .const fn ls =>
+    if fn != indName || ls != expectedLevels then false
+    else
+      let args := e.getAppArgs
+      if args.size != numArgs then false
+      else
+        Id.run do
+          for j in [:numArgs] do
+            if args[j]! != .bvar (totalBinders - 1 - j) then
+              return false
+          return true
+  | _ => false
+
+def isCanonicalCtorIdxImplBody (indName : Name) (iv : InductiveVal) (cinfo : ConstantInfo) : Bool :=
+  if cinfo.levelParams != iv.levelParams then false
+  else
+    match cinfo.value? (allowOpaque := true) with
+    | none => false
+    | some val =>
+      let expectedBinders := iv.numParams + iv.numIndices + 1
+      match stripLambdasExact expectedBinders val with
+      | some (.app (.app (.const ``getObjTagNat ls) indApp) (.bvar 0)) =>
+        ls.length == 1 &&
+        isCanonicalIndApp indName iv expectedBinders indApp
+      | _ => false
+
+def isCanonicalCtorIdxWrapperBody (kEnv : Kernel.Environment) (indName : Name) (iv : InductiveVal) (cinfo : ConstantInfo) : Bool :=
+  match cinfo with
+  | .defnInfo dv =>
+    if dv.safety != .safe || dv.levelParams != iv.levelParams then false
+    else
+      let totalBinders := iv.numParams + iv.numIndices + 1
+      match stripLambdasExact totalBinders dv.value with
+      | none => false
+      | some body =>
+        let expectedLevels := Level.one :: iv.levelParams.map Level.param
+        match body.getAppFn with
+        | .const fn ls =>
+          if fn != .str indName "casesOn" || ls != expectedLevels then false
+          else
+            let args := body.getAppArgs
+            let expectedArgs := iv.numParams + 1 + iv.numIndices + 1 + iv.numCtors
+            if args.size != expectedArgs then false
+            else
+              Id.run do
+                for j in [:iv.numParams] do
+                  if args[j]! != .bvar (totalBinders - 1 - j) then return false
+                match stripLambdasExact (iv.numIndices + 1) args[iv.numParams]! with
+                | some (.const ``Nat []) => pure ()
+                | _ => return false
+                for j in [:iv.numIndices] do
+                  if args[iv.numParams + 1 + j]! != .bvar (iv.numIndices - j) then return false
+                if args[iv.numParams + 1 + iv.numIndices]! != .bvar 0 then return false
+                let mut cidx : Nat := 0
+                for ctorName in iv.ctors do
+                  let some (.ctorInfo cv) := kEnv.find? ctorName | return false
+                  let alt := args[iv.numParams + 1 + iv.numIndices + 1 + cidx]!
+                  match stripLambdasExact cv.numFields alt with
+                  | some (.lit (.natVal v)) => if v != cidx then return false
+                  | _ => return false
+                  cidx := cidx + 1
+                return true
+        | _ => false
+  | _ => false
+
+def isAutoCtorIdxPair (env : Environment) (wasBefore : Name -> Bool) (indName : Name) : Bool :=
+  if wasBefore indName then false
+  else
+    let kEnv := env.checked.get
+    let privEnv := env.setExporting false
+    let wName := .str indName "ctorIdx"
+    let iName := .str wName "_impl"
+    match kEnv.find? indName, kEnv.find? wName, privEnv.find? iName with
+    | some (.inductInfo iv), some wInfo, some iInfo =>
+      iv.numCtors >= 2 &&
+      !iv.isUnsafe &&
+      hasLargeElimCasesOn kEnv indName iv &&
+      (Lean.Compiler.getImplementedBy? env wName == some iName) &&
+      (Lean.Compiler.getImplementedBy? env iName).isNone &&
+      isCanonicalCtorIdxWrapperBody kEnv indName iv wInfo &&
+      isCanonicalCtorIdxImplBody indName iv iInfo
+    | _, _, _ => false
+
+def isAutoCtorIdxImpl (env : Environment) (wasBefore : Name -> Bool) (n : Name) (_ : ConstantInfo) : Bool :=
+  match n with
+  | .str (.str indName "ctorIdx") "_impl" => isAutoCtorIdxPair env wasBefore indName
+  | _ => false
+
+def isAutoCtorIdxWrapper (env : Environment) (wasBefore : Name -> Bool) (n : Name) : Bool :=
+  match n with
+  | .str indName "ctorIdx" => isAutoCtorIdxPair env wasBefore indName
+  | _ => false
+
+def constKind : ConstantInfo -> String
+  | .thmInfo _ => "theorem"
+  | .defnInfo _ => "def"
+  | .axiomInfo _ => "axiom"
+  | .opaqueInfo _ => "opaque"
+  | .quotInfo _ => "quot"
+  | .inductInfo _ => "inductive"
+  | .ctorInfo _ => "ctor"
+  | .recInfo _ => "recursor"
+
+def evalConstInEnv (env : Environment) (wasBefore : Name -> Bool) (source : String) (n : Name) (cinfo : ConstantInfo) : KernelAxiomFinding :=
+  let axs := collectAxiomsDFS env n
+  let hasSorry := axs.contains `sorryAx
+  let extra := axs.filter (fun a => !allowedT0.contains a)
+  let isUns := cinfo.isUnsafe && !isAutoCtorIdxImpl env wasBefore n cinfo
+  let isPart := cinfo.isPartial
+  let hasImplBy := (Lean.Compiler.getImplementedBy? env n).isSome && !isAutoCtorIdxWrapper env wasBefore n
+  let hasExt := Lean.isExtern env n
+  let hasInit :=
+    Lean.hasInitAttr env n ||
+    Lean.isIOUnitInitFn env n ||
+    (Lean.getInitFnNameFor? env n).isSome
+  let verdict :=
+    if hasSorry then "REJECT_SORRY_AX"
+    else if isUns then "REJECT_UNSAFE"
+    else if hasImplBy then "REJECT_IMPLEMENTED_BY"
+    else if hasExt then "REJECT_EXTERN"
+    else if hasInit then "REJECT_INIT_ATTR"
+    else if !extra.isEmpty then "REJECT_NON_T0_AXIOM"
+    else "ACCEPT_T0"
+  {
+    decl := n.toString
+    kind := constKind cinfo
+    source := source
+    isUnsafe := isUns
+    isPartial := isPart
+    hasImplementedBy := hasImplBy
+    hasExtern := hasExt
+    hasInitAttr := hasInit
+    axioms := (axs.map (·.toString)).toArray
+    nonStandardAxioms := (extra.map (·.toString)).toArray
+    hasSorryAx := hasSorry
+    verdict := verdict
+  }
+
+def auditCommandAndTrees (envBefore envAfter : Environment) (trees : List InfoTree) : IO KernelAuditSummary := do
+  let kBefore := envBefore.checked.get
+  let kAfter := envAfter.checked.get
+  let wasBefore (n : Name) : Bool :=
+    kBefore.constants.contains n || envBefore.constants.contains n
+
+  let mut seen : NameSet := {}
+  let mut rawFindings : Array KernelAxiomFinding := #[]
+  let mut transCount : Nat := 0
+  let mut retroCount : Nat := 0
+
+  -- Pass A1: Kernel stage-2 U elab stage-2 union (ZERO name-based skip filters)
+  let stage2Decls := kAfter.constants.foldStage2 (fun acc n cinfo => acc.push (n, cinfo)) #[]
+  let allStage2 := envAfter.constants.map₂.toList.foldl (fun acc p => acc.push p) stage2Decls
+  for (n, cinfo) in allStage2 do
+    if !wasBefore n && !seen.contains n then
+      seen := seen.insert n
+      rawFindings := rawFindings.push (evalConstInEnv envAfter wasBefore "passA_new" n cinfo)
+      if Lean.isStructure envAfter n then
+        for field in Lean.getStructureFields envAfter n do
+          if let some defFn := Lean.getDefaultFnForField? envAfter n field then
+            if !seen.contains defFn then
+              if let some defInfo := envAfter.find? defFn then
+                seen := seen.insert defFn
+                rawFindings := rawFindings.push (evalConstInEnv envAfter wasBefore "passA_struct_default" defFn defInfo)
+
+  -- Pass A2: Retroactive attribute diff on pre-existing constants
+  let privAfter := envAfter.setExporting false
+  let implAfterMap := (Lean.Compiler.implementedByAttr.ext.getState envAfter).2
+  for (n, implFn) in implAfterMap.toList do
+    if wasBefore n && !seen.contains n then
+      if Lean.Compiler.getImplementedBy? envBefore n != some implFn then
+        seen := seen.insert n
+        retroCount := retroCount + 1
+        if let some cinfo := privAfter.find? n then
+          rawFindings := rawFindings.push (evalConstInEnv envAfter wasBefore "passA2_retro_impl_by" n cinfo)
+
+  let extAfterMap := (Lean.externAttr.ext.getState envAfter).2
+  for (n, _) in extAfterMap.toList do
+    if wasBefore n && !seen.contains n then
+      if Lean.getExternAttrData? envBefore n != Lean.getExternAttrData? envAfter n then
+        seen := seen.insert n
+        retroCount := retroCount + 1
+        if let some cinfo := privAfter.find? n then
+          rawFindings := rawFindings.push (evalConstInEnv envAfter wasBefore "passA2_retro_extern" n cinfo)
+
+  let initAfterMap := (Lean.regularInitAttr.ext.getState envAfter).2
+  for (n, initFn) in initAfterMap.toList do
+    if wasBefore n && !seen.contains n then
+      if Lean.regularInitAttr.getParam? envBefore n != some initFn then
+        seen := seen.insert n
+        retroCount := retroCount + 1
+        if let some cinfo := privAfter.find? n then
+          rawFindings := rawFindings.push (evalConstInEnv envAfter wasBefore "passA2_retro_init" n cinfo)
+
+  let builtinInitAfterMap := (Lean.builtinInitAttr.ext.getState envAfter).2
+  for (n, initFn) in builtinInitAfterMap.toList do
+    if wasBefore n && !seen.contains n then
+      if Lean.builtinInitAttr.getParam? envBefore n != some initFn then
+        seen := seen.insert n
+        retroCount := retroCount + 1
+        if let some cinfo := privAfter.find? n then
+          rawFindings := rawFindings.push (evalConstInEnv envAfter wasBefore "passA2_retro_builtin_init" n cinfo)
+
+  -- Pass B: InfoTree transient `ctx.env` & instantiated `TermInfo.expr` scan
+  let mut directTermSorry : Bool := false
+  for tree in trees do
+    let pairs := tree.foldInfo (init := #[]) fun ctx info acc =>
+      match info with
+      | .ofCommandInfo _ => acc.push (ctx, info)
+      | .ofTermInfo _ => acc.push (ctx, info)
+      | _ => acc
+    for (ctx, info) in pairs do
+      match info with
+      | .ofCommandInfo _ =>
+        let kCtx := ctx.env.checked.get
+        let ctxStage2 := kCtx.constants.foldStage2 (fun acc n cinfo => acc.push (n, cinfo)) #[]
+        for (n, cinfo) in ctxStage2 do
+          if !wasBefore n && !seen.contains n then
+            seen := seen.insert n
+            transCount := transCount + 1
+            rawFindings := rawFindings.push (evalConstInEnv ctx.env wasBefore "passB_transient_cmd" n cinfo)
+      | .ofTermInfo ti =>
+        let e ← if ti.expr.hasMVar then ctx.runMetaM ti.lctx (Lean.instantiateMVars ti.expr) else pure ti.expr
+        if e.hasSorry && !directTermSorry then
+          directTermSorry := true
+          transCount := transCount + 1
+          rawFindings := rawFindings.push {
+            decl := "<TermInfo:direct_sorry>"
+            kind := "term"
+            source := "passB_term_info"
+            isUnsafe := false
+            isPartial := false
+            hasImplementedBy := false
+            hasExtern := false
+            hasInitAttr := false
+            axioms := #["sorryAx"]
+            nonStandardAxioms := #["sorryAx"]
+            hasSorryAx := true
+            verdict := "REJECT_SORRY_AX"
+          }
+        for c in e.getUsedConstants do
+          if c != ``sorryAx && !seen.contains c then
+            seen := seen.insert c
+            let privCtxEnv := ctx.env.setExporting false
+            if let some cinfo := privCtxEnv.find? c then
+              let f := evalConstInEnv privCtxEnv wasBefore "passB_term_ref" c cinfo
+              if !wasBefore c then
+                transCount := transCount + 1
+                rawFindings := rawFindings.push f
+              else if f.hasSorryAx || !f.nonStandardAxioms.isEmpty then
+                transCount := transCount + 1
+                rawFindings := rawFindings.push {
+                  f with
+                  isUnsafe := false
+                  hasImplementedBy := false
+                  hasExtern := false
+                  hasInitAttr := false
+                  verdict := if f.hasSorryAx then "REJECT_SORRY_AX" else "REJECT_NON_T0_AXIOM"
+                }
+      | _ => pure ()
+
+  let findings := rawFindings.qsort (fun a b => a.decl < b.decl)
+  let mut sorryDecls : Array String := #[]
+  let mut nonT0Decls : Array String := #[]
+  let mut unsafeDecls : Array String := #[]
+  let mut partialDecls : Array String := #[]
+  let mut implByDecls : Array String := #[]
+  let mut externDecls : Array String := #[]
+  let mut initDecls : Array String := #[]
+  for f in findings do
+    if f.hasSorryAx then sorryDecls := sorryDecls.push f.decl
+    if !f.nonStandardAxioms.isEmpty then nonT0Decls := nonT0Decls.push f.decl
+    if f.isUnsafe then unsafeDecls := unsafeDecls.push f.decl
+    if f.isPartial then partialDecls := partialDecls.push f.decl
+    if f.hasImplementedBy then implByDecls := implByDecls.push f.decl
+    if f.hasExtern then externDecls := externDecls.push f.decl
+    if f.hasInitAttr then initDecls := initDecls.push f.decl
+  return {
+    trustedBase := (allowedT0.map (·.toString)).toArray
+    auditedCount := findings.size
+    transientCount := transCount
+    retroactiveAttrCount := retroCount
+    hasSorryAx := !sorryDecls.isEmpty
+    hasNonT0Axiom := !nonT0Decls.isEmpty
+    hasUnsafe := !unsafeDecls.isEmpty
+    hasPartial := !partialDecls.isEmpty
+    hasImplementedBy := !implByDecls.isEmpty
+    hasExtern := !externDecls.isEmpty
+    hasInitAttr := !initDecls.isEmpty
+    sorryAxDecls := sorryDecls
+    nonT0Decls := nonT0Decls
+    unsafeDecls := unsafeDecls
+    partialDecls := partialDecls
+    implementedByDecls := implByDecls
+    externDecls := externDecls
+    initAttrDecls := initDecls
+    findings := findings
+  }
+
+def isRejected (ka : KernelAuditSummary) : Bool :=
+  ka.hasSorryAx || ka.hasNonT0Axiom || ka.hasUnsafe ||
+  ka.hasImplementedBy || ka.hasExtern || ka.hasInitAttr
+
+/--
+Memoized cycle-safe check for whether `decl` transitively uses `sorryAx`.
+`clean` holds constants proven sorry-free in `privEnv`; `dirty` holds constants
+proven to reach `sorryAx`. When DFS terminates without reaching `sorryAx` or
+`dirty`, the entire explored `visited` component is closed and sorry-free, so
+all nodes in `visited` are merged into `clean`.
+-/
+partial def usesSorryAxCached (privEnv : Environment) (decl : Name)
+    (clean dirty : NameSet) : Bool × NameSet × NameSet :=
+  if decl == ``sorryAx || dirty.contains decl then
+    (true, clean, dirty)
+  else if clean.contains decl then
+    (false, clean, dirty)
+  else
+    let rec go (stack : List Name) (visited : NameSet) : Bool × NameSet :=
+      match stack with
+      | [] => (false, visited)
+      | n :: rest =>
+        if n == ``sorryAx || dirty.contains n then
+          (true, visited)
+        else if clean.contains n || visited.contains n then
+          go rest visited
+        else
+          let visited := visited.insert n
+          let next :=
+            match privEnv.find? n with
+            | none => rest
+            | some cinfo =>
+              let acc := cinfo.type.foldConsts rest fun c a =>
+                if clean.contains c || visited.contains c then a else c :: a
+              let acc := match cinfo.value? (allowOpaque := true) with
+                | some v => v.foldConsts acc fun c a =>
+                  if clean.contains c || visited.contains c then a else c :: a
+                | none => acc
+              match cinfo with
+              | .inductInfo iv =>
+                let acc := iv.all.foldl (fun a nm => if clean.contains nm || visited.contains nm then a else nm :: a) acc
+                iv.ctors.foldl (fun a ctor => if clean.contains ctor || visited.contains ctor then a else ctor :: a) acc
+              | .recInfo rv =>
+                rv.rules.foldl (fun a rule =>
+                  rule.rhs.foldConsts a fun c a' =>
+                    if clean.contains c || visited.contains c then a' else c :: a') acc
+              | _ => acc
+          go next visited
+    let (found, visited) := go [decl] {}
+    if found then
+      (true, clean, dirty.insert decl)
+    else
+      let clean' := visited.foldl (fun acc n => acc.insert n) clean
+      (false, clean', dirty)
+
+/--
+Lightweight default-mode fallback: when `InfoTree.sorries` is empty, detect
+kernel-level `sorryAx` (e.g. `sorryAx False true` with `set_option warn.sorry false`)
+using memoized `sorryAx`-only reachability (`cleanCache` persisted per `env` for
+constants in `envAfter`), skipping Pass A2 attribute scans, `ctorIdx` checks,
+and non-`sorryAx` axiom collection.
+-/
+def findKernelSorryFallback (envBefore envAfter : Environment) (trees : List InfoTree)
+    (cleanCache : NameSet) : IO (List Sorry × NameSet) := do
+  let kBefore := envBefore.checked.get
+  let kAfter := envAfter.checked.get
+  let privAfter := envAfter.setExporting false
+  let wasBefore (n : Name) : Bool :=
+    kBefore.constants.contains n || envBefore.constants.contains n
+
+  let mut clean := cleanCache
+  let mut dirty : NameSet := {}
+  let mut checked : NameSet := {}
+  let mut sorryDecls : Array String := #[]
+  let mut directTermSorry : Bool := false
+
+  -- Pass A1: newly added declarations in envAfter (+ structure field default fns)
+  let stage2Decls := kAfter.constants.foldStage2 (fun acc n _ => acc.push n) #[]
+  let allStage2 := envAfter.constants.map₂.toList.foldl (fun acc p => acc.push p.1) stage2Decls
+  for n in allStage2 do
+    if !wasBefore n && !checked.contains n then
+      checked := checked.insert n
+      let (hasS, clean', dirty') := usesSorryAxCached privAfter n clean dirty
+      clean := clean'
+      dirty := dirty'
+      if hasS then sorryDecls := sorryDecls.push n.toString
+      if Lean.isStructure envAfter n then
+        for field in Lean.getStructureFields envAfter n do
+          if let some defFn := Lean.getDefaultFnForField? envAfter n field then
+            if !checked.contains defFn then
+              checked := checked.insert defFn
+              let (hasDefS, clean'', dirty'') := usesSorryAxCached privAfter defFn clean dirty
+              clean := clean''
+              dirty := dirty''
+              if hasDefS then sorryDecls := sorryDecls.push defFn.toString
+
+  -- Pass B: InfoTree transient `ctx.env` & `TermInfo.expr` scan.
+  -- Only constants present in `privAfter` are merged into persistent `clean`
+  -- so transient names (absent from `envAfter`) can never poison future turns.
+  for tree in trees do
+    let pairs := tree.foldInfo (init := #[]) fun ctx info acc =>
+      match info with
+      | .ofCommandInfo _ => acc.push (ctx, info)
+      | .ofTermInfo _ => acc.push (ctx, info)
+      | _ => acc
+    for (ctx, info) in pairs do
+      match info with
+      | .ofCommandInfo _ =>
+        let kCtx := ctx.env.checked.get
+        let ctxStage2 := kCtx.constants.foldStage2 (fun acc n _ => acc.push n) #[]
+        let privCtxEnv := ctx.env.setExporting false
+        for n in ctxStage2 do
+          if !wasBefore n && !checked.contains n then
+            checked := checked.insert n
+            if (privAfter.find? n).isSome then
+              let (hasS, clean', dirty') := usesSorryAxCached privAfter n clean dirty
+              clean := clean'
+              dirty := dirty'
+              if hasS then sorryDecls := sorryDecls.push n.toString
+            else
+              let (hasS, _, dirty') := usesSorryAxCached privCtxEnv n clean dirty
+              dirty := dirty'
+              if hasS then sorryDecls := sorryDecls.push n.toString
+      | .ofTermInfo ti =>
+        let e ← if ti.expr.hasMVar then ctx.runMetaM ti.lctx (Lean.instantiateMVars ti.expr) else pure ti.expr
+        if e.hasSorry then
+          directTermSorry := true
+        for c in e.getUsedConstants do
+          if c != ``sorryAx && !checked.contains c then
+            checked := checked.insert c
+            if (privAfter.find? c).isSome then
+              let (hasS, clean', dirty') := usesSorryAxCached privAfter c clean dirty
+              clean := clean'
+              dirty := dirty'
+              if hasS then sorryDecls := sorryDecls.push c.toString
+            else
+              let privCtxEnv := ctx.env.setExporting false
+              if (privCtxEnv.find? c).isSome then
+                let (hasS, _, dirty') := usesSorryAxCached privCtxEnv c clean dirty
+                dirty := dirty'
+                if hasS then sorryDecls := sorryDecls.push c.toString
+      | _ => pure ()
+
+  let sortedNamed := sorryDecls.qsort (· < ·)
+  let reportDecls :=
+    if sortedNamed.isEmpty && directTermSorry then #["<TermInfo:direct_sorry>"]
+    else sortedNamed
+  let out := reportDecls.toList.map fun d =>
+    { pos := ⟨1, 0⟩
+      endPos := ⟨1, 0⟩
+      goal := s!"declaration '{d}' uses 'sorryAx'"
+      proofState := none }
+  return (out, clean)
+
+end KernelAudit
+
 /--
 Run a command, returning the id of the new environment, and any messages and sorries.
 -/
@@ -309,10 +840,28 @@ def runCommand (s : Command) : M IO (CommandResponse ⊕ Error) := do
   let messages ← messages.mapM fun m => Message.of m
   -- For debugging purposes, sometimes we print out the trees here:
   -- trees.forM fun t => do IO.println (← t.format)
+  let kernelAudit ← match s.strictAudit with
+  | some true =>
+    let ka ← KernelAudit.auditCommandAndTrees initialCmdState.env cmdState.env trees
+    if KernelAudit.isRejected ka then
+      return .inr ⟨s!"KERNEL_AUDIT_REJECTED: {(toJson ka).compress}"⟩
+    pure (some ka)
+  | _ => pure none
   let sorries ← sorries trees initialCmdState.env none
   let sorries ← match s.rootGoals with
   | some true => pure (sorries ++ (← collectRootGoalsAsSorries trees initialCmdState.env))
   | _ => pure sorries
+  let initialCleanCache : Lean.NameSet ← match s.env with
+    | none => pure {}
+    | some i => pure ((← get).sorryFreeCaches[i]?.getD {})
+  let (sorries, updatedCleanCache) ← match s.strictAudit with
+  | some true => pure (sorries, initialCleanCache)
+  | _ =>
+    let hasError := messages.any fun m => match m.severity with | .error => true | _ => false
+    if sorries.isEmpty && !hasError then
+      KernelAudit.findKernelSorryFallback initialCmdState.env cmdState.env trees initialCleanCache
+    else
+      pure (sorries, initialCleanCache)
   let tactics ← match s.allTactics with
   | some true => tactics trees initialCmdState.env
   | _ => pure []
@@ -323,7 +872,7 @@ def runCommand (s : Command) : M IO (CommandResponse ⊕ Error) := do
         fileMap := default,
         snap? := none,
         cancelTk? := none } }
-  let env ← recordCommandSnapshot cmdSnapshot
+  let env ← recordCommandSnapshot cmdSnapshot updatedCleanCache
   let jsonTrees := match s.infotree with
   | some "full" => trees
   | some "tactics" => trees.flatMap InfoTree.retainTacticInfo
@@ -339,7 +888,8 @@ def runCommand (s : Command) : M IO (CommandResponse ⊕ Error) := do
       messages,
       sorries,
       tactics
-      infotree }
+      infotree
+      kernelAudit }
 
 def processFile (s : File) : M IO (CommandResponse ⊕ Error) := do
   try
