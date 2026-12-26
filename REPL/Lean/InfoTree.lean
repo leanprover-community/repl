@@ -182,10 +182,17 @@ partial def findAllInfoTactics (t : InfoTree) (ctx? : Option ContextInfo) (rootG
   match t with
   | .context ctx t => t.findAllInfoTactics (ctx.mergeIntoOuter? ctx?) rootGoals
   | .node info ts =>
+    -- The root goals are the initial goals of the innermost enclosing `by` block.
+    let rootGoals := match info with
+    | .ofTacticInfo i =>
+      if rootGoals.isEmpty || i.name? == some ``Lean.Parser.Term.byTactic then
+        i.goalsBefore
+      else
+        rootGoals
+    | _ => rootGoals
     let tInfo := match info with
     | .ofTacticInfo i =>
       if info.isOriginal && i.isSubstantive then
-        let rootGoals := if rootGoals.isEmpty then i.goalsBefore else rootGoals
         [(info, ctx?, rootGoals)]
       else
         []

@@ -95,6 +95,7 @@ def recordProofSnapshot (proofState : ProofSnapshot) : M m Nat := do
   return id
 
 def sorries (trees : List InfoTree) (env? : Option Environment) (rootGoals? : Option (List MVarId))
+    (blockGoals : List MVarId := [])
 : M m (List Sorry) :=
   trees.flatMap InfoTree.sorries |>.filter (fun t => match t.2.1 with
     | .term _ none => false
@@ -112,7 +113,7 @@ def sorries (trees : List InfoTree) (env? : Option Environment) (rootGoals? : Op
           let s ← ProofSnapshot.create ctx lctx env? [] rootGoals? [t]
           pure ("\n".intercalate <| (← s.ppGoals).map fun s => s!"{s}", some s)
         | .term _ none => unreachable!
-        let proofStateId ← proofState.mapM recordProofSnapshot
+        let proofStateId ← proofState.mapM fun s => recordProofSnapshot { s with blockGoals }
         return Sorry.of goal pos endPos proofStateId
 
 def ppTactic (ctx : ContextInfo) (stx : Syntax) : IO Format :=
@@ -124,7 +125,10 @@ def ppTactic (ctx : ContextInfo) (stx : Syntax) : IO Format :=
 def tactics (trees : List InfoTree) (env? : Option Environment) : M m (List Tactic) :=
   trees.flatMap InfoTree.tactics |>.mapM
     fun ⟨ctx, stx, rootGoals, goals, pos, endPos, ns⟩ => do
-      let proofState := some (← ProofSnapshot.create ctx none env? goals rootGoals)
+      -- The proof of `rootGoals` may use declarations that are missing from `env?`, such as
+      -- `foo._proof_1`, so the kernel can only check the proof of `goals`.
+      let proofState := some { ← ProofSnapshot.create ctx none env? goals none with
+        blockGoals := rootGoals }
       let goals := s!"{(← ctx.ppGoals goals)}".trimAscii.toString
       let tactic := Format.pretty (← ppTactic ctx stx)
       let proofStateId ← proofState.mapM recordProofSnapshot
@@ -200,7 +204,10 @@ def getProofStatus (proofState : ProofSnapshot) : M m String := do
             let pf ← abstractAllLambdaFVars pf
             let pft ← Meta.inferType pf >>= instantiateMVars
 
-            if pf.hasExprMVar then
+            -- The rest of the enclosing `by` block has to be finished as well.
+            let pfs := pf :: (← proofState.blockGoals.mapM (instantiateMVars <| mkMVar ·))
+
+            if pfs.any (·.hasExprMVar) then
               return "Incomplete: contains metavariable(s)"
 
             -- Find all level parameters
@@ -221,7 +228,7 @@ def getProofStatus (proofState : ProofSnapshot) : M m String := do
             catch ex =>
               return s!"Error: kernel type check failed: {← ex.toMessageData.toString}"
 
-            if pf.hasSorry then
+            if pfs.any (·.hasSorry) then
               return "Incomplete: contains sorry"
             return "Completed"
 
@@ -245,7 +252,7 @@ def createProofStepReponse (proofState : ProofSnapshot) (old? : Option ProofSnap
   | none => pure trees
   -- For debugging purposes, sometimes we print out the trees here:
   -- trees.forM fun t => do IO.println (← t.format)
-  let sorries ← sorries trees none (some proofState.rootGoals)
+  let sorries ← sorries trees none (some proofState.rootGoals) proofState.blockGoals
   let id ← recordProofSnapshot proofState
   return {
     proofState := id

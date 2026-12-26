@@ -111,6 +111,8 @@ structure ProofSnapshot where
   tacticState   : Tactic.State
   tacticContext : Tactic.Context
   rootGoals     : List MVarId
+  /-- For snapshots from `allTactics`, the initial goals of the enclosing `by` block. -/
+  blockGoals    : List MVarId := []
 
 namespace ProofSnapshot
 
@@ -278,7 +280,8 @@ def pickle (p : ProofSnapshot) (path : FilePath) : IO Unit := do
      ({ p'.termContext with } : CompactableTermContext),
      p'.tacticState,
      p'.tacticContext,
-     p'.rootGoals)
+     p'.rootGoals,
+     p'.blockGoals)
 
 /--
 Unpickle a `ProofSnapshot`.
@@ -286,10 +289,10 @@ Unpickle a `ProofSnapshot`.
 def unpickle (path : FilePath) (cmd? : Option CommandSnapshot) :
     IO (ProofSnapshot × CompactedRegion) := unsafe do
   let ((imports, map₂, coreState, coreContext, metaState, metaContext, termState, termContext,
-    tacticState, tacticContext, rootGoals), region) ←
+    tacticState, tacticContext, rootGoals, blockGoals), region) ←
     _root_.unpickle (Array Import × PHashMap Name ConstantInfo × CompactableCoreState ×
       Core.Context × Meta.State × CompactableMetaContext × Term.State × CompactableTermContext ×
-      Tactic.State × Tactic.Context × List MVarId) path
+      Tactic.State × Tactic.Context × List MVarId × List MVarId) path
   let env ← match cmd? with
   | none =>
     enableInitializersExecution
@@ -306,7 +309,8 @@ def unpickle (path : FilePath) (cmd? : Option CommandSnapshot) :
     termContext := { termContext with }
     tacticState
     tacticContext
-    rootGoals }
+    rootGoals
+    blockGoals }
   let (_, p'') ← p'.runCoreM do
     for o in ← getOpenDecls do
       if let .simple ns _ := o then
