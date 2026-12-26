@@ -1,0 +1,93 @@
+{"tactics":
+ [{"usedConstants": ["False", "And.intro", "True"],
+   "tactic": "constructor",
+   "proofState": 1,
+   "pos": {"line": 2, "column": 2},
+   "goals": "⊢ False ∧ True",
+   "endPos": {"line": 2, "column": 13}},
+  {"usedConstants":
+   ["False",
+    "sorryAx",
+    "instOfNatNat",
+    "Lean.Name.num",
+    "Lean.Name.str",
+    "Lean.Name.anonymous",
+    "Nat",
+    "Lean.Name",
+    "OfNat.ofNat",
+    "Bool.false"],
+   "tactic": "sorry",
+   "proofState": 2,
+   "pos": {"line": 3, "column": 4},
+   "goals": "case left\n⊢ False",
+   "endPos": {"line": 3, "column": 9}},
+  {"usedConstants": ["True.intro"],
+   "tactic": "exact True.intro",
+   "proofState": 3,
+   "pos": {"line": 4, "column": 4},
+   "goals": "case right\n⊢ True",
+   "endPos": {"line": 4, "column": 20}}],
+ "sorries":
+ [{"proofState": 0,
+   "pos": {"line": 3, "column": 4},
+   "goal": "case left\n⊢ False",
+   "endPos": {"line": 3, "column": 9}}],
+ "messages":
+ [{"severity": "warning",
+   "pos": {"line": 1, "column": 0},
+   "endPos": {"line": 1, "column": 7},
+   "data": "declaration uses `sorry`"}],
+ "env": 0}
+
+{"proofStatus": "Incomplete: contains sorry", "proofState": 4, "goals": []}
+
+{"tactics":
+ [{"usedConstants":
+   ["instOfNatNat",
+    "Nat",
+    "And.intro",
+    "LT.lt",
+    "True",
+    "instLTNat",
+    "OfNat.ofNat"],
+   "tactic": "constructor",
+   "proofState": 5,
+   "pos": {"line": 2, "column": 2},
+   "goals": "n : Nat\nh : 3 < n\n⊢ 2 < n ∧ True",
+   "endPos": {"line": 2, "column": 13}},
+  {"usedConstants":
+   ["instOfNatNat",
+    "Nat",
+    "LT.lt",
+    "Decidable.byContradiction",
+    "Nat.decLt",
+    "instLTNat",
+    "OfNat.ofNat",
+    "Not"],
+   "tactic": "omega",
+   "proofState": 6,
+   "pos": {"line": 3, "column": 4},
+   "goals": "case left\nn : Nat\nh : 3 < n\n⊢ 2 < n",
+   "endPos": {"line": 3, "column": 9}},
+  {"usedConstants": ["True.intro"],
+   "tactic": "exact (by trivial)",
+   "proofState": 7,
+   "pos": {"line": 4, "column": 4},
+   "goals": "case right\nn : Nat\nh : 3 < n\n⊢ True",
+   "endPos": {"line": 4, "column": 22}},
+  {"usedConstants": ["True.intro"],
+   "tactic": "trivial",
+   "proofState": 8,
+   "pos": {"line": 4, "column": 14},
+   "goals": "n : Nat\nh : 3 < n\n⊢ True",
+   "endPos": {"line": 4, "column": 21}}],
+ "env": 1}
+
+{"proofStatus": "Incomplete: contains metavariable(s)",
+ "proofState": 9,
+ "goals": []}
+
+{"proofStatus": "Completed", "proofState": 10, "goals": []}
+
+{"proofStatus": "Completed", "proofState": 11, "goals": []}
+
